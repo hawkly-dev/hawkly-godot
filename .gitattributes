@@ -1,0 +1,4 @@
+# Downloads (GitHub zip, Godot Asset Library) carry only the addon.
+/**        export-ignore
+/addons    !export-ignore
+/addons/** !export-ignore
