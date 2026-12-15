@@ -10,6 +10,8 @@ Hawkly is in closed beta: [join the waiting list](https://hawkly.dev/#waitlist) 
 
 - Godot **4.4 or later**, GDScript. Error events need Godot **4.5+**.
 - Godot 3.x and .NET/C# builds are not supported.
+- Windows, macOS, Linux, Android, iOS and Web exports. See
+  [platform support](https://hawkly.dev/docs/godot-platforms/) for what differs on each one, especially the Web.
 
 ## Install
 
@@ -36,8 +38,8 @@ Hawkly.forget_me()                                 # ask Hawkly to delete this p
 var id: String = Hawkly.get_player_id()            # show it in your privacy screen
 ```
 
-- Nothing heavy runs on the main thread: sending happens in a worker thread, with an offline queue (up to 5 MB or
-  48 h) that resumes on the next launch.
+- Nothing heavy runs on the main thread: sending happens in a worker thread (on the Web, through the browser's
+  `fetch`), with an offline queue (up to 5 MB or 48 h; 1 MB on the Web) that resumes on the next launch.
 - Headless builds (dedicated servers, CI) never open a session.
 - Never put personal data in events: no names, emails, chat text or precise location. The player id is random.
 

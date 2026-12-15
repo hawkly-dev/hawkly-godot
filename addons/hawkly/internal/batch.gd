@@ -44,6 +44,8 @@ static func device_info() -> Dictionary:
 	var os_version: String = OS.get_version_alias()
 	if os_version.is_empty():
 		os_version = OS.get_version()
+	if OS.has_feature("web"):
+		os_version = web_platform()  # os is "Web"; the browser's system is what tells players apart
 	if not os_version.is_empty():
 		device["os_version"] = os_version.left(TEXT_MAX_LENGTH)
 	var locale: String = OS.get_locale()
@@ -64,6 +66,14 @@ static func device_info() -> Dictionary:
 	if cores > 0:
 		device["cpu_cores"] = clampi(cores, 0, UINT16_MAX)
 	return device
+
+
+## Web export: the system the browser runs on (from its user agent), "" when unknown.
+static func web_platform() -> String:
+	for pair: Array in [["web_android", "Android"], ["web_ios", "iOS"], ["web_windows", "Windows"], ["web_macos", "macOS"], ["web_linuxbsd", "Linux"]]:
+		if OS.has_feature(pair[0]):
+			return pair[1]
+	return ""
 
 
 ## The envelope around [param events]. [code]sent_at[/code] and [code]config_rev[/code] are stamped

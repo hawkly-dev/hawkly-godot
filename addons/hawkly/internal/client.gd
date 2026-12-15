@@ -1,7 +1,10 @@
 extends RefCounted
 ## The SDK core, driven by the [code]Hawkly[/code] autoload on the main thread: session, ids,
 ## validation, batching, config (C2) and the reaction to every C1/C2 response. Network I/O runs on
-## the [Transport] worker; everything here is cheap bookkeeping.
+## the [Transport] worker (Web: the browser's fetch); everything here is cheap bookkeeping.
+## In [member web_mode] the page lifecycle replaces the process one: a hidden tab flushes and saves
+## at once ([method on_page_hidden]), a closing tab ends the session and hands the queue to
+## keepalive requests ([method on_page_unload]), and quitting never waits.
 ## The offline queue worker loads and saves completed batches. The session ticket
 ## ([code]session.json[/code], C1 §1) lets the next launch rebuild the session_end of a crashed run.
 ## Sessions also end by timeout ([code]idle[/code]/[code]background[/code]) and resume on the next
@@ -19,6 +22,7 @@ const RateLimit := preload("rate_limit.gd")
 const Rules := preload("rules.gd")
 const Sampling := preload("sampling.gd")
 const SessionClock := preload("session_clock.gd")
+const Storage := preload("storage.gd")
 const Transport := preload("transport.gd")
 const Util := preload("util.gd")
 const Validator := preload("validator.gd")
@@ -42,6 +46,12 @@ const FAILURES_BEFORE_CONFIG_REFETCH: int = 3
 ## Distinct invalid names warned about in the console (debug builds), so a bad call in a loop
 ## does not flood it.
 const MAX_INVALID_WARNINGS: int = 20
+## Web: the offline queue lives in localStorage (~5 MB per site, shared with the game and, on sites such
+## as itch.io, with other games), so it keeps at most this much whatever the config allows.
+const WEB_MAX_QUEUE_BYTES: int = 1048576
+
+## Web export: synchronous queue store, page lifecycle, no waiting on quit. Set before [method start].
+var web_mode: bool = false
 
 var player_id: String = ""
 var session_id: String = ""
@@ -109,6 +119,7 @@ var _disabled_by_ingest: bool = false
 var _stopped: bool = false  # 401 (this run) or key revoked (this build)
 var _closing: bool = false
 var _closed: bool = false
+var _unloaded: bool = false  # Web: the page was hidden for good (pagehide); undone by a bfcache restore
 var _warned: Dictionary = {}
 
 # Volume (C2 §4, §5, limits) and privacy (C1 §7, §10)
@@ -201,6 +212,8 @@ func _open_session(now: int, reason: String = "launch") -> void:
 ## Per frame: active time, session timeout, automatic events, flush timer, config refresh, sends
 ## and responses.
 func tick() -> void:
+	if _unloaded:
+		return
 	var now: int = _now_ticks()
 	_restore_queue()
 	_accumulate_active(now)
@@ -230,6 +243,13 @@ func tick() -> void:
 func close(reason: String, timeout_ms: int) -> void:
 	if _closed:
 		return
+	if web_mode:
+		# The page's main loop is the game's: waiting here would freeze the tab and send nothing.
+		if not _unloaded:
+			_unload(reason)
+		_closed = true
+		_transport.stop(_now_ticks())
+		return
 	_closed = true
 	var deadline: int = _now_ticks() + timeout_ms
 	_end_session(reason)
@@ -256,6 +276,99 @@ func close(reason: String, timeout_ms: int) -> void:
 	# next launch, and the server merges both ends (same reserved seq).
 	if not _ticket_session.is_empty():
 		_save_ticket(false)
+
+
+# ---------------------------------------------------------------------------------------------
+# Web page lifecycle (web_mode)
+
+## The tab was hidden (another tab, minimized, phone locked). No frame runs until it shows again and
+## the browser may close or kill it meanwhile: the buffer becomes a batch, everything is saved and the
+## oldest batch goes out now. The autoload reports the focus loss separately ([method on_focus]).
+func on_page_hidden() -> void:
+	if _closed or _unloaded:
+		return
+	var now: int = _now_ticks()
+	_restore_queue()
+	_flush()
+	_expire_queue()
+	_queue_dirty = true  # saved even when unchanged: the store may have failed a write earlier
+	_save_queue()
+	_maybe_send(now)
+
+
+## A result arrived while no frame runs (hidden tab): handle it and send the next batch.
+func pump() -> void:
+	if _closed or _unloaded:
+		return
+	var now: int = _now_ticks()
+	for result: Dictionary in _transport.poll_results():
+		_on_result(result, now)
+	_save_queue()
+	_maybe_send(now)
+
+
+## The page is going away (tab or window closed, reload, navigation): ends the session (quit) and hands
+## the queue to keepalive requests. The page may come back from the back/forward cache
+## ([method on_page_restored]).
+func on_page_unload() -> void:
+	if _closed or _unloaded:
+		return
+	_unload("quit")
+
+
+## The page came back from the back/forward cache after [method on_page_unload]: a new session
+## (reason resume) starts.
+func on_page_restored() -> void:
+	if _closed or not _unloaded:
+		return
+	_unloaded = false
+	_resumable = _collecting and not _stopped
+	_maybe_resume()
+
+
+## Ends the session and, with no frame left to run, sends what fits in the keepalive budget (the
+## session_end first) and saves the rest. A batch handed to the browser while online leaves the queue:
+## resending it on the next visit would count it twice. Offline, everything stays for the next visit.
+func _unload(reason: String) -> void:
+	_unloaded = true
+	var now: int = _now_ticks()
+	_restore_queue()
+	for result: Dictionary in _transport.poll_results():
+		_on_result(result, now)
+	_check_session_timeout(now)  # a session over its timeout in the background ends as background
+	_end_session(reason)
+	_flush()
+	_expire_queue()
+	_send_on_unload()
+	if _queue_store != null:
+		_queue_store.save(_pending)
+	for path: String in _ended_tickets:
+		_remove_file(path)
+	_ended_tickets = []
+	if not _ticket_session.is_empty():
+		_save_ticket(false)
+
+
+func _send_on_unload() -> void:
+	if _pending.is_empty() or not _can_send() or not _initial_config_checked:
+		return
+	var online: bool = _transport.online()
+	var ends: Array[Dictionary] = []
+	var others: Array[Dictionary] = []
+	for entry: Dictionary in _pending:
+		var has_end: bool = (entry["batch"]["events"] as Array).any(func(event: Dictionary) -> bool: return event.get("type") == "session_end")
+		(ends if has_end else others).append(entry)
+	var sent: Array[int] = []
+	for entry: Dictionary in ends + others:
+		var body: PackedByteArray = Batch.encode(_stamped(entry, _send_attempts if entry["id"] == _last_send_id else 0))
+		if _transport.send_now(_ingest_url(), _batch_headers(), body) and online:
+			sent.append(entry["id"])
+	for id: int in sent:
+		var idx: int = _find_pending(id)
+		if idx >= 0:
+			_remove_entry(idx)
+	if sent.has(_in_flight):
+		_in_flight = 0
 
 
 ## Player input. Ends a session that already timed out and opens one with reason resume.
@@ -661,6 +774,8 @@ func _make_entry(batch: Dictionary, events: Array[Dictionary], event_bytes: int,
 ## Oldest batches go first when the queue passes max_queue_bytes (counted as queue_full).
 func _enforce_queue_limit() -> void:
 	var max_queue: int = _settings["limits"]["max_queue_bytes"]
+	if web_mode:
+		max_queue = mini(max_queue, WEB_MAX_QUEUE_BYTES)
 	while _pending_bytes > max_queue and not _pending.is_empty():
 		var idx: int = 1 if _pending.size() > 1 and _pending[0]["id"] == _in_flight else 0
 		_drop_entry(idx, "queue_full")
@@ -697,7 +812,7 @@ func _clear_queue() -> void:
 
 
 func _create_queue_store(path: String) -> QueueStore:
-	return QueueStore.new(path)
+	return QueueStore.new(path, not web_mode)  # Web: no threads, and localStorage writes are synchronous
 
 
 func _restore_queue() -> void:
@@ -805,26 +920,36 @@ func _maybe_send(now: int) -> void:
 	if _last_send_id != _in_flight:
 		_last_send_id = _in_flight
 		_send_attempts = 0
-	var sent_at: int = _now_ms()
-	var batch: Dictionary = Batch.stamp(entry["batch"], sent_at, _config.get("rev", ""))
-	var health: Dictionary = batch["health"]
-	health["queue_bytes"] = _pending_bytes
-	health["queue_batches"] = _pending.size()
-	health["oldest_age_s"] = clampi((sent_at - int(entry["created"])) / 1000, 0, Batch.UINT32_MAX)
-	health["retries"] = _send_attempts
+	var batch: Dictionary = _stamped(entry, _send_attempts)
 	_send_attempts += 1
 	_transport.submit({
 		"id": entry["id"],
 		"kind": "batch",
 		"method": HTTPClient.METHOD_POST,
 		"url": _ingest_url(),
-		"headers": PackedStringArray([
-			"Authorization: Bearer " + _public_key,
-			"Content-Type: application/json",
-			"Content-Encoding: gzip",
-		]),
+		"headers": _batch_headers(),
 		"batch": batch,
 	})
+
+
+## [param entry]'s batch as sent now: sent_at, config_rev and the queue state in health.
+func _stamped(entry: Dictionary, retries: int) -> Dictionary:
+	var sent_at: int = _now_ms()
+	var batch: Dictionary = Batch.stamp(entry["batch"], sent_at, _config.get("rev", ""))
+	var health: Dictionary = batch["health"]
+	health["queue_bytes"] = _pending_bytes
+	health["queue_batches"] = _pending.size()
+	health["oldest_age_s"] = clampi((sent_at - int(entry["created"])) / 1000, 0, Batch.UINT32_MAX)
+	health["retries"] = retries
+	return batch
+
+
+func _batch_headers() -> PackedStringArray:
+	return PackedStringArray([
+		"Authorization: Bearer " + _public_key,
+		"Content-Type: application/json",
+		"Content-Encoding: gzip",
+	])
 
 
 func _on_result(result: Dictionary, now: int) -> void:
@@ -1161,15 +1286,12 @@ func _remove_ticket() -> void:
 
 
 func _remove_file(path: String) -> void:
-	if FileAccess.file_exists(path):
-		DirAccess.remove_absolute(path)
+	Storage.remove(path)
 
 
 func _crash_ticket_paths() -> PackedStringArray:
 	var out: PackedStringArray = []
-	if not DirAccess.dir_exists_absolute(_store_dir):
-		return out
-	for name: String in DirAccess.get_files_at(_store_dir):
+	for name: String in Storage.list(_store_dir):
 		if name.begins_with(CRASH_TICKET_PREFIX) and name.ends_with(".json"):
 			out.append(_store_dir.path_join(name))
 	return out
@@ -1186,7 +1308,7 @@ func _recover_crashed_sessions() -> void:
 	var saved: Variant = Util.read_json(path)
 	if _is_rebuildable(saved):
 		var kept: String = _store_dir.path_join("%s%s.json" % [CRASH_TICKET_PREFIX, saved["session_id"]])
-		if DirAccess.rename_absolute(path, kept) != OK:
+		if not Storage.rename(path, kept):
 			_remove_file(path)
 			_queue_crash_end(saved, "")  # still sent from memory in this run
 	else:

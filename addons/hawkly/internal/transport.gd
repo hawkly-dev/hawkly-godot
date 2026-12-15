@@ -65,6 +65,17 @@ func stop(deadline_ticks: int) -> void:
 	_thread = null
 
 
+## Starts a request that outlives the process right away (Web: a closing tab). Native builds have no
+## such request: false, the batch stays in the offline queue.
+func send_now(_url: String, _headers: PackedStringArray, _body: PackedByteArray) -> bool:
+	return false
+
+
+## False when the platform knows the device is offline.
+func online() -> bool:
+	return true
+
+
 func _worker_loop() -> void:
 	while true:
 		_semaphore.wait()

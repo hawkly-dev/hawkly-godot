@@ -7,6 +7,7 @@ extends RefCounted
 ## deletion requests not sent yet: after [method Hawkly.forget_me] it is the only player data on disk.
 
 const Ids := preload("ids.gd")
+const Storage := preload("storage.gd")
 const Util := preload("util.gd")
 
 const CONSENT_FILE: String = "consent.json"
@@ -27,9 +28,7 @@ static func save_consent(dir: String, granted: bool) -> bool:
 	var path: String = dir.path_join(CONSENT_FILE)
 	if not granted:
 		return Util.write_json(path, {"granted": false})
-	if FileAccess.file_exists(path):
-		return DirAccess.remove_absolute(path) == OK
-	return true
+	return Storage.remove(path)
 
 
 ## Pending deletion requests: [code]{ player_id, steam_id }[/code] ([code]steam_id[/code] String or null).
@@ -53,7 +52,7 @@ static func load_forgets(dir: String) -> Array[Dictionary]:
 static func save_forgets(dir: String, requests: Array[Dictionary]) -> bool:
 	var path: String = dir.path_join(FORGET_FILE)
 	if requests.is_empty():
-		return DirAccess.remove_absolute(path) == OK if FileAccess.file_exists(path) else true
+		return Storage.remove(path)
 	return Util.write_json(path, {"requests": requests})
 
 
@@ -87,8 +86,6 @@ static func forget_body(request: Dictionary, sent_at: int) -> PackedByteArray:
 ## Removes the offline queue files of other scopes (another config URL or key used this directory).
 ## The current scope's files are removed by the queue worker, which may be writing them.
 static func remove_other_queues(dir: String, current_prefix: String) -> void:
-	if not DirAccess.dir_exists_absolute(dir):
-		return
-	for name: String in DirAccess.get_files_at(dir):
+	for name: String in Storage.list(dir):
 		if name.begins_with(QUEUE_FILE_PREFIX) and not name.begins_with(current_prefix):
-			DirAccess.remove_absolute(dir.path_join(name))
+			Storage.remove(dir.path_join(name))

@@ -4,6 +4,7 @@ extends RefCounted
 ## original file atomically with both halves, which share the original slot.
 
 const Ids := preload("ids.gd")
+const Storage := preload("storage.gd")
 const ABANDONED_WRITE_AGE_S: int = 48 * 3600
 
 var _path: String
@@ -99,17 +100,15 @@ func _run(load_saved: bool, now_ms: int) -> void:
 func _read(load_saved: bool, now_ms: int) -> Array[Dictionary]:
 	var entries: Array[Dictionary] = []
 	var dir: String = _path.get_base_dir()
-	if not DirAccess.dir_exists_absolute(dir):
-		return entries
 	var prefix: String = _path.get_file() + "."
-	for name: String in DirAccess.get_files_at(dir):
+	for name: String in Storage.list(dir):
 		if not name.begins_with("queue-v1-"):
 			continue
 		var path: String = dir.path_join(name)
 		if name.ends_with(".tmp"):
-			var modified: int = FileAccess.get_modified_time(path)
+			var modified: int = Storage.modified_time(path)
 			if modified > 0 and modified < now_ms / 1000 - ABANDONED_WRITE_AGE_S:
-				DirAccess.remove_absolute(path)
+				Storage.remove(path)
 			continue
 		if not name.ends_with(".jsonl"):
 			continue
@@ -141,14 +140,14 @@ func _comes_before(a: Dictionary, b: Dictionary) -> bool:
 
 func _read_batch_file(path: String, session: String, slot: int) -> Variant:
 	var entries: Array[Dictionary] = []
-	var file: FileAccess = FileAccess.open(path, FileAccess.READ)
-	if file == null:
-		if FileAccess.file_exists(path):
+	var text: Variant = Storage.read_text(path)
+	if text == null:
+		if Storage.exists(path):
 			_warn_io()
 		return null
 	var json: JSON = JSON.new()
-	while not file.eof_reached() and file.get_position() < file.get_length():
-		if json.parse(file.get_line()) != OK or not json.data is Dictionary:
+	for line: String in (text as String).split("\n", false):
+		if json.parse(line) != OK or not json.data is Dictionary:
 			continue
 		var entry: Dictionary = json.data
 		var batch: Variant = entry.get("batch")
@@ -181,16 +180,15 @@ func _is_integer(value: Variant) -> bool:
 
 
 func _remove_expired_scope_file(path: String, now_ms: int) -> void:
-	var file: FileAccess = FileAccess.open(path, FileAccess.READ)
-	if file == null:
+	var text: Variant = Storage.read_text(path)
+	if text == null:
 		return
 	var json: JSON = JSON.new()
-	var parsed: Error = json.parse(file.get_line())
-	file.close()
+	var parsed: Error = json.parse((text as String).get_slice("\n", 0))
 	if parsed == OK and json.data is Dictionary:
 		var expires: Variant = json.data.get("expires")
 		if _is_integer(expires) and expires < now_ms:
-			DirAccess.remove_absolute(path)
+			Storage.remove(path)
 
 
 func _write(entries: Array[Dictionary]) -> void:
@@ -202,8 +200,7 @@ func _write(entries: Array[Dictionary]) -> void:
 		(pending[path] as Array[Dictionary]).append(entry)
 	for path: String in _written.keys():
 		if not pending.has(path):
-			var error: Error = DirAccess.remove_absolute(path) if FileAccess.file_exists(path) else OK
-			if error not in [OK, ERR_FILE_NOT_FOUND]:
+			if not Storage.remove(path):
 				_warn_io()
 				continue
 			_written.erase(path)
@@ -214,28 +211,15 @@ func _write(entries: Array[Dictionary]) -> void:
 
 
 func _write_batch_file(path: String, entries: Array[Dictionary]) -> bool:
-	var temp_path: String = "%s.%s.tmp" % [path, _writer]
-	var file: FileAccess = FileAccess.open(temp_path, FileAccess.WRITE)
-	if file == null:
-		_warn_io()
-		return false
-	var error: Error = OK
+	var lines: PackedStringArray = []
 	for entry: Dictionary in entries:
-		if not file.store_line(_encode(entry)):
-			error = ERR_FILE_CANT_WRITE
-			break
-	file.flush()
-	if error == OK:
-		error = file.get_error()
-	file.close()
-	if error == OK:
-		error = DirAccess.rename_absolute(temp_path, path)
-	if error != OK:
-		DirAccess.remove_absolute(temp_path)
-		_warn_io()
-	else:
+		lines.append(_encode(entry))
+	var written: bool = Storage.write_text(path, "\n".join(lines) + "\n", "%s.%s.tmp" % [path, _writer])
+	if written:
 		_warned = false
-	return error == OK
+	else:
+		_warn_io()
+	return written
 
 
 func _encode(entry: Dictionary) -> String:

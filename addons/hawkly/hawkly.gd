@@ -11,12 +11,17 @@ extends Node
 ## player sampling, consent, [code]forget_me[/code] and the Steam ID.
 ## [br][br]
 ## Rules every implementation must keep: never block or crash the game, nothing heavy on the
-## main thread, HTTP in a worker thread.
+## main thread, HTTP off the main thread (native: a worker thread; Web: the browser's fetch, with the
+## batch gzipped by the browser, so the Web export needs no thread support).
 
 const Client := preload("internal/client.gd")
 const Batch := preload("internal/batch.gd")
 const Util := preload("internal/util.gd")
 const Errors := preload("internal/errors.gd")
+const MemoryKV := preload("internal/memory_kv.gd")
+const Storage := preload("internal/storage.gd")
+const Web := preload("internal/web.gd")
+const WebTransport := preload("internal/web_transport.gd")
 
 const SDK_NAME: String = "godot-gdscript"
 const SDK_VERSION: String = "0.1.0"
@@ -54,6 +59,12 @@ var _scene_id: int = 0
 var _last_frame_usec: int = 0
 var _error_logger: Object = null  # Logger built by Errors.create_logger(), Godot 4.5+
 var _debugger_stats_due_ms: int = -1  # -1 = no editor panel (release build or not run from the editor)
+# Web export: the page script, and what makes the player "in focus" there (visible tab and focused canvas).
+var _web: Web = null
+var _web_transport: WebTransport = null
+var _page_visible: bool = true
+var _window_focused: bool = true
+var _web_focused: bool = true
 
 
 func _ready() -> void:
@@ -82,12 +93,31 @@ func _ready() -> void:
 		"build": Batch.build_info(),
 		"device": Batch.device_info(),
 	}
-	# Data of the addon's former name (consent choice, IDs, offline queue) moves to the new folder.
-	Util.migrate_store_dir(LEGACY_STORE_DIR, STORE_DIR)
-	var client: Client = Client.new(_config_url, _public_key, context, OS.is_debug_build(), STORE_DIR)
+	var transport: WebTransport = null
+	if OS.has_feature("web"):
+		_web = Web.new(_web_namespace())
+		if not _web.available():
+			_web = null
+			return
+		if not _web.persistent() and OS.is_debug_build():
+			push_warning("Hawkly: the browser blocks localStorage here; the offline queue only lasts while the page is open.")
+		Storage.use_kv(_web if _web.persistent() else MemoryKV.new())
+		transport = WebTransport.new(_web)
+	else:
+		# Data of the addon's former name (consent choice, IDs, offline queue) moves to the new folder.
+		Util.migrate_store_dir(LEGACY_STORE_DIR, STORE_DIR)
+	var client: Client = Client.new(_config_url, _public_key, context, OS.is_debug_build(), STORE_DIR, transport)
+	client.web_mode = _web != null
 	if not client.start():
 		return
 	_client = client
+	if _web != null:
+		_web.on_page = _on_web_page
+		transport.on_result_ready = _on_web_result_ready
+		_web_transport = transport
+		_page_visible = _web.visible()
+		transport.keepalive = not _page_visible
+		_update_web_focus()
 	get_tree().root.window_input.connect(_on_window_input)
 	_install_error_logger()
 	if OS.is_debug_build() and EngineDebugger.is_active():
@@ -113,6 +143,11 @@ func _notification(what: int) -> void:
 	match what:
 		NOTIFICATION_WM_CLOSE_REQUEST, NOTIFICATION_PREDELETE:
 			_close()
+		NOTIFICATION_WM_WINDOW_FOCUS_IN, NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+			# Web: the canvas focus is the only focus signal (no APPLICATION_FOCUS_* in a browser).
+			if _web != null:
+				_window_focused = what == NOTIFICATION_WM_WINDOW_FOCUS_IN
+				_update_web_focus()
 		NOTIFICATION_APPLICATION_FOCUS_IN, NOTIFICATION_APPLICATION_RESUMED:
 			if _client != null:
 				_client.on_focus(true)
@@ -272,6 +307,47 @@ func _close() -> void:
 		OS.call("remove_logger", _error_logger)
 		_error_logger = null
 	client.close("quit", QUIT_FLUSH_TIMEOUT_DEBUG_MS if OS.is_debug_build() else QUIT_FLUSH_TIMEOUT_MS)
+
+
+# Web export
+
+## Storage namespace of this game: sites such as itch.io serve every game from one origin, so
+## localStorage (and so the player id) would otherwise be shared between games.
+func _web_namespace() -> String:
+	var app: String = str(ProjectSettings.get_setting("application/config/name", ""))
+	return "hawkly:%s:" % (app + "\n" + str(ProjectSettings.get_setting("application/run/main_scene", ""))).sha256_text().left(12)
+
+
+func _on_web_page(what: String, value: bool) -> void:
+	if _client == null:
+		return
+	match what:
+		"visibility":
+			_page_visible = value
+			_web_transport.keepalive = not value  # the browser may close or kill a hidden tab
+			_update_web_focus()
+			if not value:
+				_client.on_page_hidden()
+		"pagehide":
+			_client.on_page_unload()
+		"pageshow":
+			_client.on_page_restored()
+			_page_visible = _web.visible()
+			_web_transport.keepalive = not _page_visible
+			_update_web_focus()
+
+
+## A request finished while the tab is hidden: no frame runs, so the result is handled now.
+func _on_web_result_ready() -> void:
+	if _client != null and not _page_visible:
+		_client.pump()
+
+
+func _update_web_focus() -> void:
+	var focused: bool = _page_visible and _window_focused
+	if focused != _web_focused:
+		_web_focused = focused
+		_client.on_focus(focused)
 
 
 func _on_window_input(_event: InputEvent) -> void:

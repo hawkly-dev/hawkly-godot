@@ -1,6 +1,8 @@
 extends RefCounted
 ## Small helpers shared by the Hawkly internals: clock, URLs and JSON files.
 
+const Storage := preload("storage.gd")
+
 ## Hosts where plain [code]http://[/code] is accepted (local tests). Everything else must be https.
 const LOCAL_HOSTS: PackedStringArray = ["127.0.0.1", "localhost"]
 
@@ -77,10 +79,8 @@ static func is_allowed_url(url: String) -> bool:
 
 ## Parsed JSON content of [param path], or [code]null[/code] when missing or unreadable.
 static func read_json(path: String) -> Variant:
-	if not FileAccess.file_exists(path):
-		return null
-	var text: String = FileAccess.get_file_as_string(path)
-	if text.is_empty():
+	var text: Variant = Storage.read_text(path)
+	if not text is String or (text as String).is_empty():
 		return null
 	var json: JSON = JSON.new()
 	if json.parse(text) != OK:
@@ -92,27 +92,15 @@ static func read_json(path: String) -> Variant:
 ## only the old one exists, so the player's consent choice, IDs and offline queue survive the rename. Returns
 ## true when it moved.
 static func migrate_store_dir(from: String, to: String) -> bool:
+	if Storage.uses_kv():
+		return false  # the Web export never stored files under the old name
 	if not DirAccess.dir_exists_absolute(from) or DirAccess.dir_exists_absolute(to):
 		return false
 	DirAccess.make_dir_recursive_absolute(to.get_base_dir())
 	return DirAccess.rename_absolute(from, to) == OK
 
 
-## Writes [param data] as JSON, creating the directory. The file is replaced atomically (temporary
-## file + rename), so a process killed mid-write leaves the previous content. Returns false on
-## failure (never throws).
+## Writes [param data] as JSON ([code]storage.gd[/code]: on disk, replaced atomically, so a process killed
+## mid-write leaves the previous content). Returns false on failure (never throws).
 static func write_json(path: String, data: Variant) -> bool:
-	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
-	var temp_path: String = path + ".tmp"
-	var file: FileAccess = FileAccess.open(temp_path, FileAccess.WRITE)
-	if file == null:
-		return false
-	var stored: bool = file.store_string(JSON.stringify(data, "", true, true))
-	file.flush()
-	var error: Error = file.get_error() if stored else ERR_FILE_CANT_WRITE
-	file.close()
-	if error == OK:
-		error = DirAccess.rename_absolute(temp_path, path)
-	if error != OK:
-		DirAccess.remove_absolute(temp_path)
-	return error == OK
+	return Storage.write_text(path, JSON.stringify(data, "", true, true))
