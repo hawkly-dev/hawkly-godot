@@ -24,7 +24,7 @@ const Web := preload("internal/web.gd")
 const WebTransport := preload("internal/web_transport.gd")
 
 const SDK_NAME: String = "godot-gdscript"
-const SDK_VERSION: String = "0.1.0"
+const SDK_VERSION: String = "0.2.0"
 
 ## Where the SDK keeps its files; the addon was called GameHawk before 2026-12-07 (data moved on first launch).
 const STORE_DIR: String = "user://hawkly"
