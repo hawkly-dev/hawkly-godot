@@ -31,6 +31,7 @@ Hawkly.progress("level_3", "complete")             # start | complete | fail
 Hawkly.earn("gold", 50)
 Hawkly.spend("gold", 30)
 Hawkly.set_session_property("difficulty", "hard")  # describes the whole session; null removes it
+Hawkly.set_scene(level)                            # only if levels swap inside a SubViewport or container
 Hawkly.new_player()                                # once, when the game creates the first save
 
 Hawkly.set_consent(false)                          # stop collecting and delete local data

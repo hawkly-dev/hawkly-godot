@@ -3,6 +3,11 @@
 Hawkly for Godot follows [semantic versioning](https://semver.org/): a new major version breaks the addon's API, a
 minor version adds features without breaking it, and a patch version only fixes bugs.
 
+## 0.3.0 · 2026-12-15
+
+- `Hawkly.set_scene(node)`: names the scene for games that swap levels inside a node that stays put (a
+  `SubViewport`, a level container), where `current_scene` never changes. `null` goes back to `current_scene`.
+
 ## 0.2.0 · 2026-12-14
 
 - Web exports: batches go out through the browser's `fetch`, compressed by the browser, and data lives in

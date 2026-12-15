@@ -24,7 +24,7 @@ const Web := preload("internal/web.gd")
 const WebTransport := preload("internal/web_transport.gd")
 
 const SDK_NAME: String = "godot-gdscript"
-const SDK_VERSION: String = "0.2.0"
+const SDK_VERSION: String = "0.3.0"
 
 ## Where the SDK keeps its files; the addon was called GameHawk before 2026-12-07 (data moved on first launch).
 const STORE_DIR: String = "user://hawkly"
@@ -56,6 +56,8 @@ var _public_key: String = ""
 var _config_url: String = ""
 var _client: Client = null
 var _scene_id: int = 0
+# Scene the game named with set_scene() (a weak reference: the game frees its levels); null = current_scene.
+var _scene_override: WeakRef = null
 var _last_frame_usec: int = 0
 var _error_logger: Object = null  # Logger built by Errors.create_logger(), Godot 4.5+
 var _debugger_stats_due_ms: int = -1  # -1 = no editor panel (release build or not run from the editor)
@@ -291,6 +293,23 @@ func set_session_property(key: String, value: Variant) -> void:
 		_client.set_session_property(key, value)
 
 
+## Names the scene the player is in, for games that swap levels inside a node that stays put (a
+## [SubViewport], a level container) and so keep the same [code]current_scene[/code] (C1 §5,
+## [code]scene[/code]). Call it with the new level every time it changes; from then on the SDK follows
+## that node instead of [code]current_scene[/code]. The name is the node's scene path without
+## [code]res://[/code] and extension, or the node's name when it was built in code. [code]null[/code]
+## goes back to [code]current_scene[/code]. A freed node keeps its scene current until the next call.
+## [codeblock]
+## var level: Node = load("res://levels/level_3.tscn").instantiate()
+## $SubViewport.add_child(level)
+## Hawkly.set_scene(level)  # scene "levels/level_3"
+## [/codeblock]
+func set_scene(node: Node) -> void:
+	_scene_override = weakref(node) if node != null else null
+	if _client != null:
+		_refresh_scene()
+
+
 ## Returns the current player ID ([code]p_[/code] + UUIDv7), for the game's privacy screen.
 ## Returns an empty string when there is none (SDK off, headless run or no consent).
 func get_player_id() -> String:
@@ -357,18 +376,24 @@ func _on_window_input(_event: InputEvent) -> void:
 
 ## Tracks the current scene for [code]scene[/code] fields and events (cheap: compares instance
 ## ids). A new instance is a new scene, even with the same path (reload). While a scene change is in
-## progress [code]current_scene[/code] is null for a frame: the previous scene stays current.
+## progress [code]current_scene[/code] is null for a frame: the previous scene stays current. The node
+## given to [method set_scene] replaces [code]current_scene[/code] while it exists.
 func _refresh_scene() -> void:
-	if not is_inside_tree():
-		return
-	var scene: Node = get_tree().current_scene
+	var scene: Node = null
+	if _scene_override != null:
+		scene = _scene_override.get_ref()
+		if scene == null:
+			return  # the game freed its level: keep the last scene until it names the next one
+	elif is_inside_tree():
+		scene = get_tree().current_scene
 	if scene == null:
 		return
 	var id: int = scene.get_instance_id()
 	if id == _scene_id:
 		return
 	_scene_id = id
-	_client.set_scene(Batch.scene_path(scene.scene_file_path))
+	var path: String = Batch.scene_path(scene.scene_file_path)
+	_client.set_scene(path if not path.is_empty() else String(scene.name).left(Batch.SCENE_MAX_LENGTH))
 
 
 ## Debug runs from the editor: [code][session_id, rows queued in the session, active ms][/code] for the
